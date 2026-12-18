@@ -434,7 +434,7 @@ sub_instruments = [(MarketFeed.NSE, "14436", MarketFeed.Ticker)]
 data.subscribe_symbols(sub_instruments)
 
 # Unsubscribe instruments which are already active on connection
-unsub_instruments = [(MarketFeed.NSE, "1333", 16)]
+unsub_instruments = [(MarketFeed.NSE, "1333", MarketFeed.Ticker)]
 
 data.unsubscribe_symbols(unsub_instruments)
 ```

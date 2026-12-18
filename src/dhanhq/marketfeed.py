@@ -541,11 +541,15 @@ class MarketFeed:
         subscription_packet = header + num_instruments_bytes + instrument_info
         return subscription_packet
 
+    def _with_default_mode(self, tuples_list):
+        """Return instruments as (exchange_segment, security_id, mode) tuples, defaulting the mode to Ticker."""
+        return [(tup[0], tup[1], MarketFeed.Ticker) if len(tup) == 2 else tuple(tup) for tup in tuples_list]
+
     def subscribe_symbols(self, symbols):
         """Function to subscribe to additional symbols when connection is already established."""
         # Update the instruments list
-        unique_symbols_set = set(self.instruments)
-        unique_symbols_set.update(symbols)
+        unique_symbols_set = set(self._with_default_mode(self.instruments))
+        unique_symbols_set.update(self._with_default_mode(symbols))
         self.instruments = list(unique_symbols_set)
 
         # If the WebSocket is open, send the subscription packet for the new symbols
@@ -581,8 +585,8 @@ class MarketFeed:
     def unsubscribe_symbols(self, symbols):
         """Function to unsubscribe symbols from connection when connection is already active."""
         # Update the instruments list by removing the specified symbols
-        unique_symbols_set = set(self.instruments)
-        unique_symbols_set.difference_update(symbols)
+        unique_symbols_set = set(self._with_default_mode(self.instruments))
+        unique_symbols_set.difference_update(self._with_default_mode(symbols))
         self.instruments = list(unique_symbols_set)
 
         # If the WebSocket is open, send the unsubscription packet for the symbols
