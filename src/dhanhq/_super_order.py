@@ -47,11 +47,14 @@ class SuperOrder:
         """
         if not order_id:
             raise ValueError("Order ID must be provided.")
+        # Leg names are enum-like values, so they are matched in upper case the
+        # same way the rest of the SDK matches transaction_type and product_type.
+        leg_name = str(leg_name).upper()
         if leg_name not in ("ENTRY_LEG", "TARGET_LEG", "STOP_LOSS_LEG"):
             raise ValueError(f"Invalid leg_name: {leg_name}. Must be one of ENTRY_LEG, TARGET_LEG, STOP_LOSS_LEG.")
 
         payload = None
-        match str(leg_name).upper():
+        match leg_name:
             case "ENTRY_LEG":
                 payload = {
                     "orderId": str(order_id),
@@ -100,6 +103,7 @@ class SuperOrder:
         """
         if not order_id:
             raise ValueError("Order ID must be provided.")
+        order_leg = str(order_leg).upper()
         if order_leg not in ("ENTRY_LEG", "TARGET_LEG", "STOP_LOSS_LEG"):
             raise ValueError("Invalid order_leg provided.")
 
@@ -179,4 +183,3 @@ class SuperOrder:
         endpoint = '/super/orders'
 
         return self.dhan_http.post(endpoint, payload)
-
