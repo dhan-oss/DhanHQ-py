@@ -14,6 +14,15 @@ from collections import defaultdict
 import json
 
 
+# Currency derivatives trade in steps of 0.0025, so two decimals change the price.
+CURRENCY_SEGMENTS = (3, 7)  # NSE_CURRENCY, BSE_CURRENCY
+
+
+def format_price(exchange_segment, value):
+    """Return a feed price as text with the decimals its exchange segment trades in."""
+    return "{:.4f}".format(value) if exchange_segment in CURRENCY_SEGMENTS else "{:.2f}".format(value)
+
+
 class MarketFeed:
     # Constants
     """WebSocket URL for DhanHQ Live Market Feed"""
@@ -350,7 +359,7 @@ class MarketFeed:
             "type" : 'Ticker Data',
             "exchange_segment" : unpack_ticker[0][2],
             "security_id" : unpack_ticker[0][3],
-            "LTP" : "{:.2f}".format(unpack_ticker[0][4]),
+            "LTP" : format_price(unpack_ticker[0][2], unpack_ticker[0][4]),
             "LTT" : self.utc_time(unpack_ticker[0][5])
         }
         return ticker_data
@@ -363,7 +372,7 @@ class MarketFeed:
             "type" : 'Previous Close',
             "exchange_segment" : unpack_pclose[0][2],
             "security_id" : unpack_pclose[0][3],
-            "prev_close" : "{:.2f}".format(unpack_pclose[0][4]),
+            "prev_close" : format_price(unpack_pclose[0][2], unpack_pclose[0][4]),
             "prev_OI" : unpack_pclose[0][5]
         }
         return prev_close
@@ -392,8 +401,8 @@ class MarketFeed:
                 "ask_quantity": current_packet[1],
                 "bid_orders": current_packet[2],
                 "ask_orders": current_packet[3],
-                "bid_price": "{:.2f}".format(current_packet[4]),
-                "ask_price": "{:.2f}".format(current_packet[5])
+                "bid_price": format_price(exchange_segment, current_packet[4]),
+                "ask_price": format_price(exchange_segment, current_packet[5])
             })
 
         market_depth = {
@@ -412,17 +421,17 @@ class MarketFeed:
             "type" : 'Quote Data',
             "exchange_segment" : unpack_quote[0][2],
             "security_id": unpack_quote[0][3],
-            "LTP": "{:.2f}".format(unpack_quote[0][4]),
+            "LTP": format_price(unpack_quote[0][2], unpack_quote[0][4]),
             "LTQ" : unpack_quote[0][5],
             "LTT" : self.utc_time(unpack_quote[0][6]),
-            "avg_price" : "{:.2f}".format(unpack_quote[0][7]),
+            "avg_price" : format_price(unpack_quote[0][2], unpack_quote[0][7]),
             "volume" : unpack_quote[0][8],
             "total_sell_quantity" : unpack_quote[0][9],
             "total_buy_quantity" : unpack_quote[0][10],
-            "open" : "{:.2f}".format(unpack_quote[0][11]),
-            "close": "{:.2f}".format(unpack_quote[0][12]),
-            "high": "{:.2f}".format(unpack_quote[0][13]),
-            "low": "{:.2f}".format(unpack_quote[0][14])
+            "open" : format_price(unpack_quote[0][2], unpack_quote[0][11]),
+            "close": format_price(unpack_quote[0][2], unpack_quote[0][12]),
+            "high": format_price(unpack_quote[0][2], unpack_quote[0][13]),
+            "low": format_price(unpack_quote[0][2], unpack_quote[0][14])
         }
         return quote_data
 
@@ -463,28 +472,28 @@ class MarketFeed:
                 "ask_quantity": current_packet[1],
                 "bid_orders": current_packet[2],
                 "ask_orders": current_packet[3],
-                "bid_price": "{:.2f}".format(current_packet[4]),
-                "ask_price": "{:.2f}".format(current_packet[5])
+                "bid_price": format_price(unpack_full[0][2], current_packet[4]),
+                "ask_price": format_price(unpack_full[0][2], current_packet[5])
             })
 
         full_packet = {
             "type" : 'Full Data',
             "exchange_segment" : unpack_full[0][2],
             "security_id": unpack_full[0][3],
-            "LTP": "{:.2f}".format(unpack_full[0][4]),
+            "LTP": format_price(unpack_full[0][2], unpack_full[0][4]),
             "LTQ" : unpack_full[0][5],
             "LTT" : self.utc_time(unpack_full[0][6]),
-            "avg_price" : "{:.2f}".format(unpack_full[0][7]),
+            "avg_price" : format_price(unpack_full[0][2], unpack_full[0][7]),
             "volume" : unpack_full[0][8],
             "total_sell_quantity" : unpack_full[0][9],
             "total_buy_quantity" : unpack_full[0][10],
             "OI" : unpack_full[0][11],
             "oi_day_high" : unpack_full[0][12],
             "oi_day_low" : unpack_full[0][13],
-            "open" : "{:.2f}".format(unpack_full[0][14]),
-            "close": "{:.2f}".format(unpack_full[0][15]),
-            "high": "{:.2f}".format(unpack_full[0][16]),
-            "low": "{:.2f}".format(unpack_full[0][17]),
+            "open" : format_price(unpack_full[0][2], unpack_full[0][14]),
+            "close": format_price(unpack_full[0][2], unpack_full[0][15]),
+            "high": format_price(unpack_full[0][2], unpack_full[0][16]),
+            "low": format_price(unpack_full[0][2], unpack_full[0][17]),
             "depth": depth
         }
         return full_packet
