@@ -237,18 +237,18 @@ dhan.intraday_minute_data(security_id, exchange_segment, instrument_type, from_d
 # Historical Daily Data
 dhan.historical_daily_data(security_id, exchange_segment, instrument_type, from_date, to_date)
 
-# Expired Options Data
+# Expired Options Data (up to one day per request)
 dhan.expired_options_data(
     security_id=13,
     exchange_segment="NSE_FNO",
-    instrument_type="INDEX",
+    instrument_type="OPTIDX",
     expiry_flag="MONTH",
     expiry_code=1,
     strike="ATM",
     drv_option_type="CALL",
     required_data=["open", "high", "low", "close", "volume"],
-    from_date="2023-01-01",
-    to_date="2023-01-31"
+    from_date="2023-01-02",
+    to_date="2023-01-02"
 )
 
 # Time Converter
