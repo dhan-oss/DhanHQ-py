@@ -1,5 +1,316 @@
-{
-    "status": "success",
-    "remarks": "",
-    "data": {}
-}
+"""Weekly Sensex option-selling rules: signal, strikes, position size, rough backtest.
+
+Does NOT place orders. Backtest premiums are Black-Scholes estimates, not market prices.
+
+  pip install pandas numpy yfinance
+  python sensex_option_selling.py signal   --download --lot-size N --capital 500000
+  python sensex_option_selling.py backtest --download --lot-size N --capital 500000
+  python sensex_option_selling.py backtest --csv data.csv --lot-size N
+      (CSV columns: Date,Open,High,Low,Close,VIX)
+
+Get the current Sensex lot size from BSE or your broker.
+"""
+import argparse
+import math
+from statistics import NormalDist
+
+import numpy as np
+import pandas as pd
+
+N = NormalDist()
+
+# ---------------- settings ----------------
+RATE = 0.065              # risk-free rate
+STRIKE_STEP = 100
+HEDGE_WIDTH = 500
+TARGET_POP = 0.80         # estimated probability of profit at expiry
+PROFIT_TARGET = 0.50      # keep 50% of premium
+STOP_MULTIPLE = 1.00      # loss equal to premium
+SLIPPAGE = 2.0            # points per leg, each way
+COST_PER_LEG = 30.0       # rupees per leg, each way (brokerage + taxes, estimate)
+
+
+# ---------------- data ----------------
+def download(years):
+    import yfinance as yf
+
+    def get(ticker):
+        d = yf.download(ticker, period=f"{years}y", interval="1d",
+                        auto_adjust=False, progress=False)
+        if d.empty:
+            raise SystemExit(f"No data for {ticker}. Use --csv instead.")
+        if isinstance(d.columns, pd.MultiIndex):
+            d.columns = d.columns.get_level_values(0)
+        return d
+
+    px = get("^BSESN")[["Open", "High", "Low", "Close"]]
+    vix = get("^INDIAVIX")["Close"].rename("VIX")  # Nifty-based, used as a proxy
+    return px.join(vix, how="inner").dropna()
+
+
+def load_csv(path):
+    d = pd.read_csv(path, parse_dates=["Date"]).set_index("Date").sort_index()
+    return d[["Open", "High", "Low", "Close", "VIX"]].dropna()
+
+
+# ---------------- indicators ----------------
+def wilder(s, n=14):
+    return s.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
+
+
+def add_indicators(d):
+    d = d.copy()
+    h, l, c = d.High, d.Low, d.Close
+    d["EMA20"] = c.ewm(span=20, adjust=False).mean()
+    d["EMA50"] = c.ewm(span=50, adjust=False).mean()
+
+    up, down = h.diff(), -l.diff()
+    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), d.index)
+    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), d.index)
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr = wilder(tr)
+    d["PDI"] = 100 * wilder(plus_dm) / atr
+    d["MDI"] = 100 * wilder(minus_dm) / atr
+    dx = 100 * (d.PDI - d.MDI).abs() / (d.PDI + d.MDI).replace(0, np.nan)
+    d["ADX"] = wilder(dx)
+
+    d["RangeHigh"] = h.rolling(20).max()
+    d["RangeLow"] = l.rolling(20).min()
+    d["TouchUp"] = (l <= d.EMA20).astype(int).rolling(5).max()    # pulled back to EMA20
+    d["TouchDown"] = (h >= d.EMA20).astype(int).rolling(5).max()  # rose to EMA20
+    d["PrevHigh"], d["PrevLow"] = h.shift(), l.shift()
+    d["VIXChange"] = d.VIX.pct_change()
+    return d
+
+
+def regime(r):
+    if r.Close > r.EMA20 > r.EMA50 and r.ADX > 25 and r.PDI > r.MDI:
+        return "BULLISH"
+    if r.Close < r.EMA20 < r.EMA50 and r.ADX > 25 and r.MDI > r.PDI:
+        return "BEARISH"
+    if r.ADX < 20:
+        return "SIDEWAYS"
+    return "UNCLEAR"
+
+
+def entry_ok(r, reg):
+    if r.VIXChange > 0.10:
+        return False, "India VIX jumped more than 10%"
+    if reg == "BULLISH":
+        ok = r.TouchUp == 1 and r.Close > r.PrevHigh
+        return ok, "needs a pullback to EMA20, then a close above the previous high"
+    if reg == "BEARISH":
+        ok = r.TouchDown == 1 and r.Close < r.PrevLow
+        return ok, "needs a rise to EMA20, then a close below the previous low"
+    if reg == "SIDEWAYS":
+        pos = (r.Close - r.RangeLow) / (r.RangeHigh - r.RangeLow)
+        return 0.25 <= pos <= 0.75, "price must be in the middle half of the 20-day range"
+    return False, "no clear market condition"
+
+
+# ---------------- option maths ----------------
+def bs(spot, strike, t, iv, kind):
+    """Return (price, absolute delta). kind is 'CE' or 'PE'."""
+    if t <= 0:
+        value = max(spot - strike, 0) if kind == "CE" else max(strike - spot, 0)
+        return value, float(value > 0)
+    d1 = (math.log(spot / strike) + (RATE + iv * iv / 2) * t) / (iv * math.sqrt(t))
+    d2 = d1 - iv * math.sqrt(t)
+    disc = strike * math.exp(-RATE * t)
+    if kind == "CE":
+        return spot * N.cdf(d1) - disc * N.cdf(d2), N.cdf(d1)
+    return disc * N.cdf(-d2) - spot * N.cdf(-d1), N.cdf(-d1)
+
+
+def cost_to_close(legs, spot, t, iv):
+    return sum(-side * bs(spot, k, t, iv, kind)[0] for side, kind, k in legs)
+
+
+def prob_above(spot, level, t, iv):
+    """Black-Scholes probability that Sensex finishes above level."""
+    d2 = (math.log(spot / level) + (RATE - iv * iv / 2) * t) / (iv * math.sqrt(t))
+    return N.cdf(d2)
+
+
+def pop(legs, credit, spot, t, iv):
+    """Probability of finishing between the breakeven points at expiry."""
+    put = next((k for side, kind, k in legs if side < 0 and kind == "PE"), None)
+    call = next((k for side, kind, k in legs if side < 0 and kind == "CE"), None)
+    low = prob_above(spot, put - credit, t, iv) if put else 1.0
+    high = prob_above(spot, call + credit, t, iv) if call else 0.0
+    return low - high
+
+
+def build_legs(reg, spot, t, iv, target, slip_per_leg=0.0):
+    """Closest strikes whose estimated POP reaches target.
+
+    Returns (legs, net credit, POP), or None. side +1 = bought, -1 = sold.
+    """
+    put = math.floor(spot / STRIKE_STEP) * STRIKE_STEP
+    call = math.ceil(spot / STRIKE_STEP) * STRIKE_STEP
+    for _ in range(200):
+        buys, sells = [], []
+        if reg in ("BULLISH", "SIDEWAYS"):
+            buys.append((1, "PE", put - HEDGE_WIDTH))
+            sells.append((-1, "PE", put))
+        if reg in ("BEARISH", "SIDEWAYS"):
+            buys.append((1, "CE", call + HEDGE_WIDTH))
+            sells.append((-1, "CE", call))
+        legs = buys + sells
+        credit = cost_to_close(legs, spot, t, iv) - slip_per_leg * len(legs)
+        if credit <= 0:
+            return None
+        p = pop(legs, credit, spot, t, iv)
+        if p >= target:
+            return legs, credit, p
+        # Move the riskier sold strike further away.
+        if reg == "BULLISH":
+            put -= STRIKE_STEP
+        elif reg == "BEARISH":
+            call += STRIKE_STEP
+        elif 1 - prob_above(spot, put, t, iv) > prob_above(spot, call, t, iv):
+            put -= STRIKE_STEP
+        else:
+            call += STRIKE_STEP
+    return None
+
+
+def size(capital, risk, credit, lot):
+    max_loss = (HEDGE_WIDTH - credit) * lot
+    return int(capital * risk // max_loss), max_loss
+
+
+def next_thursday(date):
+    return date + pd.Timedelta(days=(3 - date.weekday()) % 7 or 7)
+
+
+# ---------------- signal ----------------
+def signal(d, args):
+    r = d.iloc[-1]
+    date = d.index[-1]
+    reg = regime(r)
+    ok, why = entry_ok(r, reg)
+    expiry = next_thursday(date)
+    dte = (expiry - date).days
+
+    print(f"Data date : {date:%a %d %b %Y}  (run after market close)")
+    print(f"Close {r.Close:.0f} | EMA20 {r.EMA20:.0f} | EMA50 {r.EMA50:.0f}")
+    print(f"ADX {r.ADX:.1f} | +DI {r.PDI:.1f} | -DI {r.MDI:.1f} | VIX {r.VIX:.2f}")
+    print(f"Market    : {reg}")
+    if date.weekday() != 4:
+        print("NO ENTRY: the weekly plan enters on Friday.")
+        return
+    if not ok:
+        print(f"NO TRADE: {why}.")
+        return
+
+    t, iv = dte / 365, r.VIX / 100
+    built = build_legs(reg, r.Close, t, iv, args.pop)
+    if built is None:
+        print("NO TRADE: no strikes meet the POP target with a positive premium.")
+        return
+    legs, credit, chance = built
+    lots, max_loss = size(args.capital, args.risk, credit, args.lot_size)
+
+    print(f"Expiry    : {expiry:%d %b} ({dte} DTE; check holidays)")
+    for side, kind, k in legs:
+        print(f"  {'BUY ' if side > 0 else 'SELL'} {k} {kind}")
+    print(f"Est. premium {credit:.1f} points. Use live option-chain prices.")
+    print(f"Est. POP at expiry: {chance:.1%}")
+    print(f"Max profit per lot: Rs {credit * args.lot_size:,.0f} (before costs)")
+    print(f"Target: close at {credit * (1 - PROFIT_TARGET):.1f} | "
+          f"Stop: close at {credit * (1 + STOP_MULTIPLE):.1f}")
+    print(f"Max loss per lot: Rs {max_loss:,.0f} (before costs) | Lots allowed: {lots}")
+    if lots == 0:
+        print("SKIP: one lot is above your risk limit.")
+
+
+# ---------------- backtest ----------------
+def backtest(d, args):
+    capital = args.capital
+    trades = []
+    for i in range(60, len(d)):
+        date, r = d.index[i], d.iloc[i]
+        if date.weekday() != 4:
+            continue
+        expiry = next_thursday(date)
+        if d.index[-1] < expiry:
+            break
+        reg = regime(r)
+        if not entry_ok(r, reg)[0]:
+            continue
+
+        t, iv = (expiry - date).days / 365, r.VIX / 100
+        built = build_legs(reg, r.Close, t, iv, args.pop, SLIPPAGE)
+        if built is None:
+            continue
+        legs, credit, chance = built
+        slip = SLIPPAGE * len(legs)
+        lots, _ = size(capital, args.risk, credit, args.lot_size)
+        if lots == 0:
+            continue
+
+        # Check daily closes; exit on the last trading day before expiry at the latest.
+        held = d[(d.index > date) & (d.index < expiry)]
+        if held.empty:
+            continue
+        for day, row in held.iterrows():
+            close_cost = cost_to_close(legs, row.Close, (expiry - day).days / 365, row.VIX / 100)
+            if close_cost <= credit * (1 - PROFIT_TARGET):
+                reason = "target"
+                break
+            if close_cost >= credit * (1 + STOP_MULTIPLE):
+                reason = "stop"
+                break
+        else:
+            reason = "time"
+
+        pnl = (credit - close_cost - slip) * args.lot_size * lots - 2 * COST_PER_LEG * len(legs)
+        capital += pnl
+        trades.append(dict(entry=date.date(), exit=day.date(), market=reg, lots=lots,
+                           credit=round(credit, 1), pop=round(chance, 3), reason=reason, pnl=round(pnl),
+                           capital=round(capital)))
+
+    if not trades:
+        print("No trades. Check the data length, lot size and capital.")
+        return
+    t = pd.DataFrame(trades)
+    equity = pd.concat([pd.Series([args.capital]), t.capital], ignore_index=True)
+    wins, losses = t[t.pnl > 0].pnl, t[t.pnl <= 0].pnl
+    print(f"Trades: {len(t)} | Win rate: {len(wins) / len(t):.1%}")
+    print(f"Average estimated POP: {t['pop'].mean():.1%}")
+    if len(wins) and len(losses):
+        need = -losses.mean() / (wins.mean() - losses.mean())
+        print(f"Win rate needed to break even: {need:.1%}")
+    print(f"Average win: Rs {wins.mean() if len(wins) else 0:,.0f} | "
+          f"Average loss: Rs {losses.mean() if len(losses) else 0:,.0f}")
+    print(f"Net P&L: Rs {t.pnl.sum():,.0f} | Max drawdown: {(equity / equity.cummax() - 1).min():.1%}")
+    print(t.groupby("market").pnl.agg(["count", "sum", "mean"]).round(0))
+    t.to_csv("trades.csv", index=False)
+    print("Saved trades.csv")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("mode", choices=["signal", "backtest"])
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--csv")
+    src.add_argument("--download", action="store_true")
+    p.add_argument("--years", type=int, default=5)
+    p.add_argument("--capital", type=float, default=500000)
+    p.add_argument("--risk", type=float, default=0.02, help="max loss per trade, 0.02 = 2%%")
+    p.add_argument("--pop", type=float, default=TARGET_POP, help="0.80 = 80%%")
+    p.add_argument("--lot-size", type=int, required=True)
+    args = p.parse_args()
+    if not 0.5 < args.pop < 0.95:
+        p.error("--pop must be between 0.5 and 0.95")
+
+    d = add_indicators(download(args.years) if args.download else load_csv(args.csv))
+    if len(d) < 80:
+        raise SystemExit("Need at least 80 days of data.")
+    (signal if args.mode == "signal" else backtest)(d, args)
+
+
+if __name__ == "__main__":
+    main()
